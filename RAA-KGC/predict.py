@@ -46,7 +46,7 @@ class BertPredictor:
             self.model = torch.nn.DataParallel(self.model).cuda()
             self.use_cuda = True
         elif torch.cuda.is_available():
-            device = torch.device('cuda:1' if torch.cuda.is_available() else 'cpu')
+            device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
             self.model.to(device)
             # self.model.cuda()
             self.use_cuda = True

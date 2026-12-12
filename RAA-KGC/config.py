@@ -39,6 +39,56 @@ parser.add_argument('--pre-batch', default=0, type=int,
                     help='number of pre-batch used for negatives')
 parser.add_argument('--pre-batch-weight', default=0.5, type=float,
                     help='the weight for logits from pre-batch negatives')
+parser.add_argument('--pre-batch-hard', default=False, action='store_true',
+                    help='mine top hard negatives from pre-batch queue instead of using all')
+parser.add_argument('--pre-batch-top-k', default=30, type=int,
+                    help='top-k candidate pool size in pre-batch hard mining')
+parser.add_argument('--pre-batch-skip-top', default=0, type=int,
+                    help='skip top-s highest scoring pre-batch candidates to avoid false negatives')
+parser.add_argument('--pre-batch-sample-k', default=8, type=int,
+                    help='number of hard negatives randomly sampled from pre-batch top pool (<=0 uses all in pool)')
+parser.add_argument('--exclude-hop-n', default=2, type=int,
+                    help='exclude entities within n-hop (1-hop, 2-hop, ...) of head when mining hard negatives (0 to disable)')
+parser.add_argument('--hop-max-nodes', default=100000, type=int,
+                    help='max nodes limit for BFS n-hop neighbor lookup in link graph')
+parser.add_argument('--use-global-hard', default=False, action='store_true',
+                    help='append global hard negatives mined across all entities to the back of hr_logits')
+parser.add_argument('--global-hard-k', default=8, type=int,
+                    help='number of global hard negatives randomly sampled from top pool per query')
+parser.add_argument('--global-hard-top-k', default=30, type=int,
+                    help='top-k candidate pool size per query for global hard negative mining')
+parser.add_argument('--global-hard-skip-top', default=0, type=int,
+                    help='skip top-s global candidates to avoid hidden false negatives')
+parser.add_argument('--global-hard-weight', default=0.5, type=float,
+                    help='weight multiplier for global hard negative logits')
+parser.add_argument('--global-hard-start-epoch', default=1, type=int,
+                    help='epoch to start mining/using global hard negatives (0 uses initial model)')
+parser.add_argument('--global-hard-refresh-epochs', default=0, type=int,
+                    help='re-compute global entity embedding cache every N epochs (0 computes only once)')
+parser.add_argument('--global-hard-encode-live', default=False, action='store_true',
+                    help='re-encode selected global hard entities with live tail_bert under no_grad instead of using cached vectors')
+parser.add_argument('--global-cache-path', default='', type=str,
+                    help='optional path to save/load precomputed global entity embedding cache (.pt)')
+parser.add_argument('--global-cache-fp16', default=False, action='store_true',
+                    help='store global entity embedding cache in float16 to reduce memory')
+parser.add_argument('--global-cache-on-cpu', default=False, action='store_true',
+                    help='keep global entity embedding cache on CPU instead of GPU')
+parser.add_argument('--global-mine-chunk-size', default=0, type=int,
+                    help='chunk size along entities when scoring global embeddings (0 scores all at once)')
+parser.add_argument('--global-eval-batch-size', default=128, type=int,
+                    help='batch size used when computing global entity embedding cache')
+parser.add_argument('--related-loss-weight', default=0.2, type=float,
+                    help='weight for relation-aware anchor loss')
+parser.add_argument('--resume-ckt-path', default='', type=str,
+                    help='optional checkpoint path to resume training from')
+parser.add_argument('--auto-resume', default=False, action='store_true',
+                    help='automatically resume from <model_dir>/model_last.mdl if it exists')
+parser.add_argument('--epochs-per-run', default=0, type=int,
+                    help='max number of epochs to run in this session (0 runs all remaining epochs up to --epochs)')
+parser.add_argument('--resume-weights-only', default=False, action='store_true',
+                    help='only load model weights when resuming (reset epoch, optimizer, scheduler, best_metric)')
+parser.add_argument('--resume-best-acc1', default=-1.0, type=float,
+                    help='optional Acc@1 override when resuming from an old checkpoint without best_metric (<0 disables)')
 parser.add_argument('--additive-margin', default=0.02, type=float, metavar='N',
                     help='additive margin for InfoNCE loss function')
 parser.add_argument('--finetune-t', action='store_true',

@@ -7,7 +7,7 @@ import torch.nn as nn
 from dataclasses import dataclass
 from transformers import AutoModel, AutoConfig
 
-from triplet_mask import construct_mask
+from triplet_mask import construct_mask, construct_pre_batch_mask, construct_global_mask_indices
 
 
 def build_model(args) -> nn.Module:
@@ -37,10 +37,34 @@ class CustomBertModel(nn.Module, ABC):
                              nn.functional.normalize(random_vector, dim=1),
                              persistent=False)
         self.offset = 0
+        self.pre_batch_valid_count = 0
         self.pre_batch_exs = [None for _ in range(num_pre_batch_vectors)]
+
+        self.pre_batch_hard = getattr(args, 'pre_batch_hard', False)
+        self.pre_batch_top_k = getattr(args, 'pre_batch_top_k', 30)
+        self.pre_batch_skip_top = getattr(args, 'pre_batch_skip_top', 0)
+        self.pre_batch_sample_k = getattr(args, 'pre_batch_sample_k', 8)
+        self.exclude_hop_n = getattr(args, 'exclude_hop_n', 2)
+        self.hop_max_nodes = getattr(args, 'hop_max_nodes', 100000)
+
+        self.use_global_hard = getattr(args, 'use_global_hard', False)
+        self.global_hard_k = getattr(args, 'global_hard_k', 8)
+        self.global_hard_top_k = getattr(args, 'global_hard_top_k', 30)
+        self.global_hard_skip_top = getattr(args, 'global_hard_skip_top', 0)
+        self.global_hard_weight = getattr(args, 'global_hard_weight', 0.5)
+        self.global_hard_encode_live = getattr(args, 'global_hard_encode_live', False)
+        self.global_mine_chunk_size = getattr(args, 'global_mine_chunk_size', 0)
+        self.register_buffer("entity_emb_cache", None, persistent=False)
+        self.entity_token_cache = None
 
         self.hr_bert = AutoModel.from_pretrained(args.pretrained_model)
         self.tail_bert = deepcopy(self.hr_bert)
+
+    def set_entity_emb_cache(self, emb_cache: torch.Tensor):
+        self.entity_emb_cache = emb_cache
+
+    def set_entity_token_cache(self, token_cache: dict):
+        self.entity_token_cache = token_cache
 
     def _encode(self, encoder, token_ids, mask, token_type_ids):
         outputs = encoder(input_ids=token_ids,
@@ -203,19 +227,14 @@ class CustomBertModel(nn.Module, ABC):
             tail_vector, hr_vector = output_dict['tail_vector'], output_dict['hr_vector']
             hr_batch_size = hr_vector.size(0)
             hr_labels = torch.arange(hr_batch_size).to(hr_vector.device)
-            hr_logits = hr_vector.mm(tail_vector.t())
+            hr_logits = hr_vector.mm(tail_vector.t())   #cái này là nhân điểm tương đồng
             if self.training:
-                hr_logits -= torch.zeros(hr_logits.size()).fill_diagonal_(self.add_margin).to(hr_logits.device)
-                hr_logits *= self.log_inv_t.exp()
+                hr_logits -= torch.zeros(hr_logits.size()).fill_diagonal_(self.add_margin).to(hr_logits.device) #cái này là trừ đi cho phần tử trên đường chéo chính
+                hr_logits *= self.log_inv_t.exp() #cái này là nhân với nghịch đảo của nhiệt độ
             triplet_mask = batch_dict.get('triplet_mask', None)
             if triplet_mask is not None:
                 hr_logits.masked_fill_(~triplet_mask, -1e4)
-            if self.args.use_self_negative and self.training:
-                head_vector = output_dict['head_vector']
-                self_neg_logits = torch.sum(hr_vector * head_vector, dim=1) * self.log_inv_t.exp()
-                self_negative_mask = batch_dict['self_negative_mask']
-                self_neg_logits.masked_fill_(~self_negative_mask, -1e4)
-                hr_logits = torch.cat([hr_logits, self_neg_logits.unsqueeze(1)], dim=-1)
+            hr_logits = self._append_extra_negatives(hr_logits, hr_vector, tail_vector, output_dict, batch_dict)
             return {'related_logits': related_logits,
                     'related_labels': related_labels,
                     'hr_labels': hr_labels,
@@ -236,42 +255,169 @@ class CustomBertModel(nn.Module, ABC):
                 hr_logits.masked_fill_(~triplet_mask, -1e4)
                 # print("triplet_mask")
 
-            if self.pre_batch > 0 and self.training:
-                pre_batch_logits = self._compute_pre_batch_logits(hr_vector, tail_vector, batch_dict)
-                hr_logits = torch.cat([hr_logits, pre_batch_logits], dim=-1)
-                # print("pre_batch")
-
-            if self.args.use_self_negative and self.training:
-                head_vector = output_dict['head_vector']
-                self_neg_logits = torch.sum(hr_vector * head_vector, dim=1) * self.log_inv_t.exp()
-                self_negative_mask = batch_dict['self_negative_mask']
-                self_neg_logits.masked_fill_(~self_negative_mask, -1e4)
-                hr_logits = torch.cat([hr_logits, self_neg_logits.unsqueeze(1)], dim=-1)
-                # print("self-negative")
+            hr_logits = self._append_extra_negatives(hr_logits, hr_vector, tail_vector, output_dict, batch_dict)
 
             return {'related_logits': None,
                     'related_labels': None,
                     'hr_labels': hr_labels,
                     'hr_logits': hr_logits}
 
+    def _append_extra_negatives(self, hr_logits: torch.Tensor,
+                                hr_vector: torch.Tensor,
+                                tail_vector: torch.Tensor,
+                                output_dict: dict,
+                                batch_dict: dict) -> torch.Tensor:
+        """Append self-negative, pre-batch hard negatives, and global hard negatives to the back of hr_logits."""
+        if not self.training:
+            return hr_logits
+
+        if self.args.use_self_negative:
+            head_vector = output_dict['head_vector']
+            self_neg_logits = torch.sum(hr_vector * head_vector, dim=1) * self.log_inv_t.exp()
+            self_negative_mask = batch_dict['self_negative_mask']
+            self_neg_logits.masked_fill_(~self_negative_mask, -1e4)
+            hr_logits = torch.cat([hr_logits, self_neg_logits.unsqueeze(1).to(hr_logits.dtype)], dim=-1)
+
+        if self.pre_batch > 0:
+            pre_batch_logits = self._compute_pre_batch_logits(hr_vector, tail_vector, batch_dict, hr_logits.dtype)
+            if pre_batch_logits.size(1) > 0:
+                hr_logits = torch.cat([hr_logits, pre_batch_logits], dim=-1)
+
+        if self.use_global_hard and self.entity_emb_cache is not None:
+            global_hard_logits = self._compute_global_hard_logits(hr_vector, batch_dict, hr_logits.dtype)
+            if global_hard_logits.size(1) > 0:
+                hr_logits = torch.cat([hr_logits, global_hard_logits], dim=-1)
+
+        return hr_logits
+
+    def _sample_hard_from_scores(self, scores: torch.Tensor,
+                                 top_k: int,
+                                 skip_top: int,
+                                 sample_k: int):
+        """Given masked similarity scores [B, M], take top_k, skip top `skip_top`, and randomly sample `sample_k`."""
+        batch_size, num_candidates = scores.size()
+        if num_candidates == 0:
+            return scores, scores.new_empty((batch_size, 0), dtype=torch.long)
+
+        eff_top_k = min(top_k, num_candidates) if top_k > 0 else num_candidates
+        eff_skip = min(max(0, skip_top), max(0, eff_top_k - 1))
+
+        top_vals, top_idx = torch.topk(scores, k=eff_top_k, dim=-1)
+        pool_vals = top_vals[:, eff_skip:]
+        pool_idx = top_idx[:, eff_skip:]
+        pool_size = pool_vals.size(1)
+
+        if 0 < sample_k < pool_size:
+            # Sample uniformly without replacement per row, prioritizing unmasked (> -1e3) candidates
+            noise = torch.rand((batch_size, pool_size), device=scores.device, dtype=torch.float32)
+            noise = noise.masked_fill(pool_vals <= -1e3, -1.0)
+            _, pick_pos = torch.topk(noise, k=sample_k, dim=-1)
+            sampled_vals = torch.gather(pool_vals, 1, pick_pos)
+            sampled_idx = torch.gather(pool_idx, 1, pick_pos)
+            return sampled_vals, sampled_idx
+
+        return pool_vals, pool_idx
+
     def _compute_pre_batch_logits(self, hr_vector: torch.tensor,
                                   tail_vector: torch.tensor,
-                                  batch_dict: dict) -> torch.tensor:
-        assert tail_vector.size(0) == self.batch_size
+                                  batch_dict: dict,
+                                  target_dtype: torch.dtype = torch.float32) -> torch.tensor:
+        cur_bs = tail_vector.size(0)
         batch_exs = batch_dict['batch_data']
-        # batch_size x num_neg
-        pre_batch_logits = hr_vector.mm(self.pre_batch_vectors.clone().t())
-        # pre_batch_logits = torch.cdist(hr_vector, self.pre_batch_vectors.clone(), p=2).clone()
-        pre_batch_logits *= self.log_inv_t.exp() * self.args.pre_batch_weight
-        if self.pre_batch_exs[-1] is not None:
-            pre_triplet_mask = construct_mask(batch_exs, self.pre_batch_exs).to(hr_vector.device)
-            pre_batch_logits.masked_fill_(~pre_triplet_mask, -1e4)
+        cap = len(self.pre_batch_exs)
 
-        self.pre_batch_vectors[self.offset:(self.offset + self.batch_size)] = tail_vector.data.clone()
-        self.pre_batch_exs[self.offset:(self.offset + self.batch_size)] = batch_exs
-        self.offset = (self.offset + self.batch_size) % len(self.pre_batch_exs)
+        if self.pre_batch_valid_count > 0:
+            valid_vecs = self.pre_batch_vectors[:self.pre_batch_valid_count]
+            valid_exs = self.pre_batch_exs[:self.pre_batch_valid_count]
+            raw_scores = hr_vector.mm(valid_vecs.clone().to(device=hr_vector.device, dtype=hr_vector.dtype).t())
 
-        return pre_batch_logits
+            if self.pre_batch_hard:
+                pre_mask = construct_pre_batch_mask(
+                    batch_exs, valid_exs, exclude_hop_n=self.exclude_hop_n, max_nodes=self.hop_max_nodes
+                ).to(hr_vector.device)
+                raw_scores.masked_fill_(~pre_mask, -1e4)
+                selected_scores, _ = self._sample_hard_from_scores(
+                    raw_scores,
+                    top_k=self.pre_batch_top_k,
+                    skip_top=self.pre_batch_skip_top,
+                    sample_k=self.pre_batch_sample_k,
+                )
+            else:
+                pre_mask = construct_mask(batch_exs, valid_exs).to(hr_vector.device)
+                raw_scores.masked_fill_(~pre_mask, -1e4)
+                selected_scores = raw_scores
+
+            scaled_logits = selected_scores * self.log_inv_t.exp() * self.args.pre_batch_weight
+            scaled_logits = scaled_logits.masked_fill(selected_scores <= -1e3, -1e4).to(target_dtype)
+        else:
+            scaled_logits = hr_vector.new_empty((hr_vector.size(0), 0), dtype=target_dtype)
+
+        # Update ring buffer with current batch's tail vectors
+        tail_detached = tail_vector.data.clone().to(self.pre_batch_vectors.dtype)
+        if cur_bs >= cap:
+            self.pre_batch_vectors.copy_(tail_detached[-cap:])
+            self.pre_batch_exs = list(batch_exs[-cap:])
+            self.offset = 0
+            self.pre_batch_valid_count = cap
+        else:
+            first_part = min(cur_bs, cap - self.offset)
+            self.pre_batch_vectors[self.offset:(self.offset + first_part)] = tail_detached[:first_part]
+            self.pre_batch_exs[self.offset:(self.offset + first_part)] = batch_exs[:first_part]
+            rem = cur_bs - first_part
+            if rem > 0:
+                self.pre_batch_vectors[:rem] = tail_detached[first_part:]
+                self.pre_batch_exs[:rem] = batch_exs[first_part:]
+            self.offset = (self.offset + cur_bs) % cap
+            self.pre_batch_valid_count = min(cap, self.pre_batch_valid_count + cur_bs)
+
+        return scaled_logits
+
+    def _compute_global_hard_logits(self, hr_vector: torch.Tensor,
+                                    batch_dict: dict,
+                                    target_dtype: torch.dtype) -> torch.Tensor:
+        batch_exs = batch_dict['batch_data']
+        cache = self.entity_emb_cache
+        num_entities = cache.size(0)
+
+        if self.global_mine_chunk_size > 0 and self.global_mine_chunk_size < num_entities:
+            score_chunks = []
+            for start in range(0, num_entities, self.global_mine_chunk_size):
+                end = min(start + self.global_mine_chunk_size, num_entities)
+                chunk = cache[start:end].to(device=hr_vector.device, dtype=hr_vector.dtype)
+                score_chunks.append(hr_vector.mm(chunk.t()))
+            scores = torch.cat(score_chunks, dim=-1)
+        else:
+            scores = hr_vector.mm(cache.to(device=hr_vector.device, dtype=hr_vector.dtype).t())
+
+        row_idx, col_idx = construct_global_mask_indices(
+            batch_exs, exclude_hop_n=self.exclude_hop_n, max_nodes=self.hop_max_nodes
+        )
+        if row_idx.numel() > 0:
+            scores[row_idx.to(scores.device), col_idx.to(scores.device)] = -1e4
+
+        selected_scores, selected_indices = self._sample_hard_from_scores(
+            scores,
+            top_k=self.global_hard_top_k,
+            skip_top=self.global_hard_skip_top,
+            sample_k=self.global_hard_k,
+        )
+
+        if self.global_hard_encode_live and self.entity_token_cache is not None and selected_indices.size(1) > 0:
+            flat_idx = selected_indices.reshape(-1).cpu()
+            token_ids = self.entity_token_cache['token_ids'][flat_idx].to(hr_vector.device)
+            mask = self.entity_token_cache['mask'][flat_idx].to(hr_vector.device)
+            token_type_ids = self.entity_token_cache['token_type_ids'][flat_idx].to(hr_vector.device)
+            with torch.no_grad():
+                live_vecs = self._encode(self.tail_bert,
+                                         token_ids=token_ids,
+                                         mask=mask,
+                                         token_type_ids=token_type_ids)
+            live_vecs = live_vecs.view(hr_vector.size(0), selected_indices.size(1), -1).to(hr_vector.dtype)
+            live_scores = torch.bmm(hr_vector.unsqueeze(1), live_vecs.transpose(1, 2)).squeeze(1)
+            selected_scores = live_scores.masked_fill(selected_scores <= -1e3, -1e4)
+
+        scaled_logits = selected_scores * self.log_inv_t.exp() * self.global_hard_weight
+        return scaled_logits.masked_fill(selected_scores <= -1e3, -1e4).to(target_dtype)
 
     @torch.no_grad()
     def predict_ent_embedding(self, tail_token_ids, tail_mask, tail_token_type_ids, **kwargs) -> dict:

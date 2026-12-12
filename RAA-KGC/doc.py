@@ -262,6 +262,7 @@ def collate(batch_data: List[dict]) -> dict:
         'triplet_mask': construct_mask(row_exs=batch_exs) if not args.is_test else None,
         'self_negative_mask': construct_self_negative_mask(batch_exs) if not args.is_test else None,
         'related_triplet_mask': construct_mask(row_exs=batch_exs_list) if not args.is_test else None,
+        'batch_data': batch_exs,
         # 'related_self_negative_mask': construct_self_negative_mask(batch_exs_list) if not args.is_test else None,
         'test_forward': False,
     }
@@ -315,7 +316,7 @@ def collate_test(batch_data: List[dict]) -> dict:
 
     return batch_dict
 
-
+#Hàm phụ để chuyển list Token ID thành Tensor và tạo Mask
 def to_indices_and_mask(batch_tensor, pad_token_id=0, need_mask=True):
     mx_len = max([t.size(0) for t in batch_tensor])
     batch_size = len(batch_tensor)

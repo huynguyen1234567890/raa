@@ -19,7 +19,8 @@ parser.add_argument('--test-path', default='', type=str, metavar='N',
                     help='path to valid data')
 
 args = parser.parse_args()
-mp.set_start_method('fork')
+# mp.set_start_method('fork')
+mp.set_start_method('spawn', force=True)
 
 
 def _check_sanity(relation_id_to_str: dict):
@@ -85,10 +86,11 @@ def preprocess_wn18rr(path):
     if not wn18rr_id2ent:
         _load_wn18rr_texts('{}/wordnet-mlj12-definitions.txt'.format(os.path.dirname(path)))
     lines = open(path, 'r', encoding='utf-8').readlines()
-    pool = Pool(processes=args.workers)
-    examples = pool.map(_process_line_wn18rr, lines)
-    pool.close()
-    pool.join()
+    # pool = Pool(processes=args.workers)
+    # examples = pool.map(_process_line_wn18rr, lines)
+    # pool.close()
+    # pool.join()
+    examples = list(map(_process_line_wn18rr, lines))
 
     _normalize_relations(examples, normalize_fn=lambda rel: rel.replace('_', ' ').strip(),
                          is_train=(path == args.train_path))

@@ -72,7 +72,7 @@ def move_to_cuda(sample):
 
     def _move_to_cuda(maybe_tensor):
         if torch.is_tensor(maybe_tensor):
-            device = torch.device('cuda:1' if torch.cuda.is_available() else 'cpu')
+            device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
             # return maybe_tensor.cuda(non_blocking=True)
             return maybe_tensor.to(device)
         elif isinstance(maybe_tensor, dict):

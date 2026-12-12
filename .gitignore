@@ -1,0 +1,38 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# Model checkpoints, weights & embedding caches
+checkpoint/
+checkpoints/
+*.mdl
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+
+# Evaluation output dumps
+task_hrt_*.json
+
+# Logs & temp files
+*.log
+*.tmp
+*.bak
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
